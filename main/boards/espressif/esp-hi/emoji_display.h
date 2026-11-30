@@ -72,7 +72,16 @@ public:
 
     virtual bool SetEmotion(const char* emotion) override;
     virtual void SetStatus(const char* status) override;
-    virtual void SetChatMessage(const char* role, const char* content) override {}
+    // Chat messages are not shown; only the text of error alerts is passed on
+    // to the error callback.
+    virtual void SetChatMessage(const char* role, const char* content) override;
+
+    // Peppe: called with the message of every error alert (status "Errore"),
+    // e.g. the server that cannot be reached. It may run on any task.
+    void SetErrorCallback(std::function<void(const std::string&)> callback)
+    {
+        on_error_ = std::move(callback);
+    }
 
     // Peppe: activation code, written large below the eyes with the site where
     // to enter it above them. It goes away with the next status change, once
@@ -99,7 +108,8 @@ public:
 private:
     // Screens that write text over the eyes. While one is shown, emotion
     // changes are ignored so nothing moves the eyes under the text.
-    enum class TextScreen { kNone, kWifiConfig, kActivation };
+    // kNoInternet: Wi-Fi is connected but the server cannot be reached.
+    enum class TextScreen { kNone, kWifiConfig, kActivation, kNoInternet };
 
     void ShowTextScreen(TextScreen screen, const std::string& top, const std::string& bottom,
                         int bottom_max_scale);
@@ -112,6 +122,8 @@ private:
     // Set from the main task and from the activation task.
     std::atomic<TextScreen> text_screen_{TextScreen::kNone};
     std::atomic<bool> clock_shown_{false};
+    std::atomic<bool> error_status_{false};  // the last status was "Errore"
+    std::function<void(const std::string&)> on_error_;
 };
 
 } // namespace anim

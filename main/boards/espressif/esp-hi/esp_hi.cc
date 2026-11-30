@@ -23,6 +23,7 @@
 #include "anim_player.h"
 #include "emoji_display.h"
 #include "clock_face.h"
+#include "problem_log.h"
 #include "rome_time.h"
 #include "scanner_led.h"
 #include "servo_dog_ctrl.h"
@@ -42,6 +43,7 @@
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -268,6 +270,65 @@ private:
         }
     }
 
+    // Peppe: why the Wi-Fi station last failed or dropped, in words, for the
+    // problem log. Written by the event loop task, read by the Wi-Fi tasks.
+    static inline std::mutex wifi_problem_mutex_;
+    static inline std::string last_wifi_problem_;
+
+    static std::string DescribeWifiReason(uint8_t reason, const std::string& ssid, int8_t rssi)
+    {
+        char text[160];
+        const char* what;
+        switch (reason) {
+        case WIFI_REASON_NO_AP_FOUND:
+            what = "rete non trovata (spenta, troppo lontana o solo a 5 GHz)";
+            break;
+        case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+        case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+            what = "sicurezza non compatibile (forse solo WPA3)";
+            break;
+        case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD:
+            what = "segnale troppo debole";
+            break;
+        case WIFI_REASON_AUTH_FAIL:
+        case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+        case WIFI_REASON_HANDSHAKE_TIMEOUT:
+        case WIFI_REASON_MIC_FAILURE:
+            what = "password errata?";
+            break;
+        case WIFI_REASON_ASSOC_FAIL:
+        case WIFI_REASON_CONNECTION_FAIL:
+        case WIFI_REASON_AUTH_EXPIRE:
+            what = "il router ha rifiutato la connessione (pieno o filtro MAC?)";
+            break;
+        case WIFI_REASON_BEACON_TIMEOUT:
+            what = "segnale perso";
+            break;
+        default:
+            what = "connessione persa";
+            break;
+        }
+        snprintf(text, sizeof(text), "Wi-Fi %s: %s (codice %u, segnale %d dBm)", ssid.c_str(),
+                 what, reason, rssi);
+        return text;
+    }
+
+    static void OnWifiDisconnected(void*, esp_event_base_t, int32_t, void* event_data)
+    {
+        auto* event = static_cast<wifi_event_sta_disconnected_t*>(event_data);
+        if (event == nullptr || event->reason == WIFI_REASON_ASSOC_LEAVE) {
+            return;  // we left on purpose (config mode, restart)
+        }
+        std::string ssid(reinterpret_cast<const char*>(event->ssid),
+                         std::min<size_t>(event->ssid_len, sizeof(event->ssid)));
+        std::string text = DescribeWifiReason(event->reason, ssid, event->rssi);
+        {
+            std::lock_guard<std::mutex> lock(wifi_problem_mutex_);
+            last_wifi_problem_ = text;
+        }
+        problem_log::Record(text);
+    }
+
     // Restart from a short-lived task, after delay_ms, so that the caller can
     // finish what it is doing first (e.g. send its HTTP reply).
     static void RestartLater(int delay_ms)
@@ -438,6 +499,27 @@ private:
         // The panel is configured once at boot: restart once the reply is out.
         RestartLater(500);
         return err;
+    }
+
+    // Peppe: last problem met (Wi-Fi, internet, server), kept across restarts.
+    //   GET  /problem          {"boot":14,"problem":{"boot":12,"time":"29/11 18:42","text":"..."}}
+    //   POST /problem?clear=1  forgets it
+    static esp_err_t ProblemGetHandler(httpd_req_t* req)
+    {
+        std::string json = problem_log::ToJson();
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, json.c_str());
+    }
+
+    static esp_err_t ProblemClearHandler(httpd_req_t* req)
+    {
+        if (QueryInt(req, "clear", 0) != 1) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_set_type(req, "application/json");
+            return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"value\"}");
+        }
+        problem_log::Clear();
+        return ProblemGetHandler(req);
     }
 
     // Peppe: clock mode and style.
@@ -668,7 +750,8 @@ private:
     }
 
     // Peppe's own HTTP server, on port 8080: POST /speak/begin, POST /speak,
-    // GET /log, GET /version, GET/POST /display, GET/POST /led and GET/POST /clock.
+    // GET /log, GET /version, GET/POST /display, GET/POST /led, GET/POST /clock
+    // and GET/POST /problem.
     //
     // It is separate from the web control server on port 80 because that one
     // keeps its handle private inside the servo_dog_ctrl managed component, so
@@ -680,7 +763,7 @@ private:
         config.ctrl_port = 32769;  // the web control server already owns the default one
         config.stack_size = 6144;
         config.max_open_sockets = 2;
-        config.max_uri_handlers = 10;
+        config.max_uri_handlers = 12;
         config.lru_purge_enable = true;
 
         httpd_handle_t server = nullptr;
@@ -745,6 +828,20 @@ private:
             .user_ctx = nullptr,
         };
         httpd_register_uri_handler(server, &clock_set_uri);
+        static const httpd_uri_t problem_get_uri = {
+            .uri = "/problem",
+            .method = HTTP_GET,
+            .handler = ProblemGetHandler,
+            .user_ctx = nullptr,
+        };
+        httpd_register_uri_handler(server, &problem_get_uri);
+        static const httpd_uri_t problem_clear_uri = {
+            .uri = "/problem",
+            .method = HTTP_POST,
+            .handler = ProblemClearHandler,
+            .user_ctx = nullptr,
+        };
+        httpd_register_uri_handler(server, &problem_clear_uri);
         static const httpd_uri_t speak_uri = {
             .uri = "/speak",
             .method = HTTP_POST,
@@ -897,7 +994,13 @@ private:
     void InitializeIot()
     {
         ESP_LOGI(TAG, "Initialize Iot");
+        problem_log::Init();
         InitializeLed();
+
+        // The default event loop may already exist; either way it is there after this.
+        esp_event_loop_create_default();
+        esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &OnWifiDisconnected,
+                                   nullptr);
 
 #ifdef CONFIG_ESP_HI_WEB_CONTROL_ENABLED
         esp_event_loop_create_default();
@@ -973,6 +1076,13 @@ private:
 
         ESP_LOGI(TAG, "Create emoji widget, panel: %p, panel_io: %p", panel, panel_io);
         display_ = new anim::EmojiWidget(panel, panel_io);
+        // Say which network Peppe was on: with several saved networks it joins
+        // the strongest, which may be one without internet.
+        display_->SetErrorCallback([](const std::string& message) {
+            std::string ssid = WifiManager::GetInstance().GetSsid();
+            problem_log::Record("Errore (Wi-Fi " + (ssid.empty() ? std::string("?") : ssid) +
+                                "): " + message);
+        });
 
 #if CONFIG_ESP_CONSOLE_NONE
         servo_dog_ctrl_config_t config = {
@@ -1126,6 +1236,18 @@ public:
             [this, callback = std::move(callback)](NetworkEvent event, const std::string& data) {
                 if (event == NetworkEvent::WifiConfigModeEnter) {
                     WatchFirstWifiSetup();
+                    // With networks saved, config mode means none of them worked.
+                    if (HasSavedWifi()) {
+                        std::string why;
+                        {
+                            std::lock_guard<std::mutex> lock(wifi_problem_mutex_);
+                            why = last_wifi_problem_;
+                        }
+                        problem_log::Record(
+                            "Nessuna rete salvata raggiungibile, entrato in configurazione" +
+                            (why.empty() ? std::string(" (nessuna rete salvata trovata)")
+                                         : "; ultimo errore: " + why));
+                    }
                     // Events come from the Wi-Fi tasks; draw from the main task.
                     Application::GetInstance().Schedule([this]() {
                         std::string ssid = WifiManager::GetInstance().GetApSsid();

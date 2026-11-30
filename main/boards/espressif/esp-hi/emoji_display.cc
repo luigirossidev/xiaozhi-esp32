@@ -224,6 +224,14 @@ bool EmojiWidget::SetEmotion(const char* emotion) {
     if (!player_ || emotion == nullptr) {
         return false;
     }
+    // Peppe: "cloud_off" comes with the alert of a failed server check: the
+    // Wi-Fi works, internet or the server does not. Say so on screen, since
+    // this display shows no status text; it stays until the check succeeds.
+    if (strcmp(emotion, "cloud_off") == 0 &&
+        (text_screen_ == TextScreen::kNone || text_screen_ == TextScreen::kNoInternet)) {
+        ShowTextScreen(TextScreen::kNoInternet, "Wi-Fi OK", "NO INTERNET", 2);
+        return true;
+    }
     if (text_screen_ != TextScreen::kNone || clock_shown_) {
         // Keep the centred eyes of the text screen under its text, or the clock.
         return true;
@@ -262,12 +270,27 @@ void EmojiWidget::SetStatus(const char* status) {
         strcmp(status, Lang::Strings::ACTIVATION) != 0) {
         HideTextScreen();
     }
+    // "No internet" stays through the retries (an error, then a new check) and
+    // goes away with any other status, once the server has been reached.
+    error_status_ = strcmp(status, Lang::Strings::ERROR) == 0;
+    if (text_screen_ == TextScreen::kNoInternet && !error_status_ &&
+        strcmp(status, Lang::Strings::CHECKING_NEW_VERSION) != 0) {
+        HideTextScreen();
+    }
     if (player_ && text_screen_ == TextScreen::kNone && !clock_shown_) {
         if (strcmp(status, Lang::Strings::LISTENING) == 0) {
             player_->StartPlayer("asking", true, 15);
         } else if (strcmp(status, Lang::Strings::STANDBY) == 0) {
             player_->StartPlayer("wake", true, 15);
         }
+    }
+}
+
+void EmojiWidget::SetChatMessage(const char* role, const char* content) {
+    // Alert() sets the status, then the emotion, then the message as "system".
+    if (error_status_ && on_error_ && role != nullptr && strcmp(role, "system") == 0 &&
+        content != nullptr && content[0] != '\0') {
+        on_error_(content);
     }
 }
 
