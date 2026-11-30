@@ -178,8 +178,10 @@ movimento. È un aut-aut hardware, non una svista del firmware.
 
 Al primo avvio Peppe non conosce la rete, quindi crea un proprio hotspot Wi-Fi. Collegati con il
 telefono, scegli la tua rete e inserisci la password: la pagina di configurazione si apre da sola.
-Appena la password è verificata e salvata, Peppe si riavvia da solo e si collega alla rete. Lo fa
-solo la prima volta: se riconfiguri il Wi-Fi quando una rete è già salvata, il riavvio non scatta.
+Appena la password è verificata e salvata, Peppe si riavvia da solo e si collega alla rete. Succede
+ogni volta che una configurazione va a buon fine, anche quando Peppe ha già altre reti salvate ed è
+entrato in configurazione perché nessuna era raggiungibile. Il riavvio non dipende da internet:
+basta che la password sia giusta.
 
 Poi il dispositivo mostra un codice di attivazione da registrare sul server. Di default punta a
 [xiaozhi.me](https://xiaozhi.me), dove un account personale permette di usare gratuitamente il
@@ -206,6 +208,11 @@ Applicazione e risorse grafiche restano intatte, ed è questione di secondi:
 esptool -p /dev/cu.usbmodem1101 --chip esp32c3 erase-region 0x9000 0x4000
 ```
 
+Senza cavi, se Peppe è collegato a una rete, l'app può fare lo stesso con `POST /reset` sul
+[server di Peppe](#il-server-di-peppe-porta-8080): `what=wifi` dimentica solo le reti,
+`what=all` cancella tutto tranne l'attivazione e la rotazione dello schermo, e
+`POST /reset/activation` cancella solo l'attivazione.
+
 C'è anche una scorciatoia senza cavi: **premi il pulsante BOOT durante l'avvio**, mentre Peppe si
 sta ancora accendendo, e rientra subito in modalità configurazione Wi-Fi senza cancellare niente
 ([esp_hi.cc:171-177](main/boards/espressif/esp-hi/esp_hi.cc#L171-L177)).
@@ -223,6 +230,19 @@ sta ancora accendendo, e rientra subito in modalità configurazione Wi-Fi senza 
 Il codice comune a tutte le board — protocolli, servizio audio, display, macchina a stati — sta in
 [main/](main/), e le note per chi sviluppa in [AGENTS.md](AGENTS.md). Il progetto segue lo stile C++
 di Google.
+
+## Se Peppe non si collega
+
+- **Si sente il messaggio vocale della configurazione e sullo schermo compare il nome dell'hotspot**:
+  Peppe non è riuscito a entrare in nessuna rete salvata (rete spenta o a 5 GHz, password cambiata,
+  solo WPA3...).
+- **Sopra gli occhi c'è "Wi-Fi OK" e sotto "NO INTERNET"**, con un beep a ogni tentativo: il Wi-Fi
+  funziona, ma da lì non si arriva al server XiaoZhi. Tipico di un router con SIM senza campo o
+  senza credito, o di una rete con pagina di accesso. Peppe riprova da solo e la scritta sparisce
+  appena il server risponde.
+
+In entrambi i casi Peppe salva il motivo nella sua memoria. Appena si ricollega a una rete
+funzionante, anche giorni dopo, lo leggi con `GET /problem`.
 
 ## Modalità orologio
 
@@ -249,43 +269,25 @@ Il disegno è in [clock_face.cc](main/boards/espressif/esp-hi/clock_face.cc), l'
 ## Il server di Peppe (porta 8080)
 
 Oltre alla WebUI dei movimenti sulla porta 80, il firmware apre un secondo piccolo server HTTP sulla
-porta 8080, definito in [esp_hi.cc](main/boards/espressif/esp-hi/esp_hi.cc). Sta a parte perché il
-server dei movimenti appartiene al componente `servo_dog_ctrl`, che non permette di aggiungergli
-percorsi.
+porta 8080, definito in [esp_hi.cc](main/boards/espressif/esp-hi/esp_hi.cc). È quello che usa l'app.
+Sta a parte perché il server dei movimenti appartiene al componente `servo_dog_ctrl`, che non
+permette di aggiungergli percorsi.
 
-| Percorso | Cosa fa |
+| Comando | Cosa fa |
 | --- | --- |
-| `GET /version` | Restituisce la versione del firmware e il MAC address Wi-Fi, per esempio `{"version":"1.0.0","mac":"a0:b1:c2:d3:e4:f5"}`. L'app confronta la versione con l'ultima pubblicata sul portale. Il MAC è lo stesso che il robot usa come `Device-Id` verso il server XiaoZhi. |
-| `GET /display` | Restituisce l'orientamento dello schermo, per esempio `{"flip":false,"gap_x":0,"gap_y":24}`. |
-| `POST /display?flip=1` | Ruota lo schermo di 180°, per i robot che hanno il display montato capovolto (`flip=0` lo rimette com'era). La scelta resta salvata sul robot, che si riavvia per applicarla. Facoltativi `gap_x` e `gap_y` (0–80): spostano la finestra di 160×80 nella memoria del display, se dopo la rotazione l'immagine non è allineata. Corpo vuoto. |
-| `GET /led` | Dice se l'effetto scanner della striscia LED è attivo, per esempio `{"scanner":true}`. |
-| `POST /led?scanner=1` | Attiva l'effetto scanner della striscia LED sopra lo schermo: una luce rossa che va avanti e indietro mentre Peppe ascolta, verde mentre risponde. `scanner=0` lo disattiva. La scelta resta salvata e vale subito, senza riavvio. È attivo di serie. Corpo vuoto. |
-| `GET /clock` | Dice se la [modalità orologio](#modalità-orologio) è accesa e con che stile, per esempio `{"on":false,"style":3}`. |
-| `POST /clock?on=1&style=3` | Accende (`on=1`) o spegne (`on=0`) la modalità orologio e/o ne sceglie lo stile, da 1 a 4; basta uno dei due parametri. Fa lo stesso della pressione di 3 secondi su BOOT: se Peppe è a riposo lo schermo cambia subito, altrimenti appena torna a riposo. Le scelte restano salvate. Corpo vuoto. |
-| `GET /log` | Restituisce gli ultimi 4 kB di log. Con il corpo montato l'USB è occupata dai servo e la console è disattivata: questo è l'unico modo di vedere cosa succede. |
-| `POST /speak/begin` | Apre la conversazione col server e risponde solo quando il server è in ascolto. Corpo vuoto. |
-| `POST /speak` | Riceve pacchetti Opus e li inoltra all'assistente **al posto del microfono**, come una frase detta con il tasto premuto. È ciò che usa l'app per far dire a Peppe una frase scritta. |
+| `GET /version` | Versione del firmware e MAC |
+| `GET` / `POST /display` | Rotazione dello schermo (riavvia) |
+| `GET` / `POST /led` | Effetto scanner della striscia LED |
+| `GET` / `POST /volume` | Volume dell'altoparlante |
+| `GET` / `POST /clock` | [Modalità orologio](#modalità-orologio) e stile |
+| `GET` / `POST /problem` | Ultimo problema di connessione |
+| `GET /wifi`, `POST /wifi/delete` | Reti salvate |
+| `POST /reset`, `POST /reset/activation` | Cancellare le reti, tutto, o solo l'attivazione |
+| `GET /log` | Ultimi 4 kB di log |
+| `POST /speak/begin`, `POST /speak` | Far dire a Peppe una frase scritta nell'app |
 
-Il corpo di `/speak` è una sequenza di pacchetti Opus (16 kHz mono), ciascuno preceduto dalla sua
-lunghezza su due byte big-endian. Parametri facoltativi nella query: `fd` (durata di ogni pacchetto
-in ms, predefinito 60), `sr` (frequenza, predefinito 16000), `pace` (pausa in ms fra un pacchetto e
-l'altro, predefinito `fd / 2`). Risponde `409` se Peppe non è a riposo e `504` se non riesce ad
-aprire la conversazione col server; valgono anche per `/speak/begin`.
-
-Tre cose da sapere prima di scrivere un client:
-
-- **Il testo scritto non è un'alternativa.** Il protocollo ha un messaggio di testo
-  (`listen`/`detect`), ma il server lo accetta solo come parola di risveglio e rifiuta tutto ciò che
-  supera una trentina di caratteri. Per questo la frase viaggia come audio.
-- **Prima `/speak/begin`, poi `/speak`.** Il C3 ha pochissimi buffer di ricezione Wi-Fi: se l'audio
-  arriva mentre Peppe sta ancora aprendo la conversazione, i dati non letti li tengono occupati e la
-  risposta del server non riesce più a entrare, con la richiesta che finisce in timeout. Chiamando
-  prima `/speak/begin` e aspettandone la risposta il problema non può presentarsi. Mandare tutto a
-  `/speak` in un colpo solo resta possibile, ma funziona in modo affidabile solo a conversazione
-  già aperta.
-- **L'audio va inviato a ritmo**, circa al doppio della velocità del parlato (un pacchetto da 60 ms
-  ogni 30 ms, con `pace=0`). Dopo `/speak/begin`, se per dieci secondi non arriva alcun pacchetto
-  Peppe chiude la conversazione da solo.
+Parametri, risposte ed errori di ogni comando, insieme a quelli della pagina di configurazione
+Wi-Fi, sono in **[docs/peppe-api.md](docs/peppe-api.md)**.
 
 ## Restare allineati con l'upstream
 
