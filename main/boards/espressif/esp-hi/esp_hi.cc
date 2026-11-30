@@ -39,7 +39,11 @@
 #include <esp_app_desc.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <ssid_manager.h>
 #include <wifi_manager.h>
+#include <cJSON.h>
+#include <nvs.h>
+#include <cctype>
 #include <algorithm>
 #include <atomic>
 #include <functional>
@@ -552,6 +556,198 @@ private:
         return ProblemGetHandler(req);
     }
 
+    // Peppe: saved Wi-Fi networks and memory reset, for the mobile app.
+    //   GET  /wifi                               {"current":"Casa","networks":["Casa","Scuola"]}
+    //   POST /wifi/delete?ssid=<name>&mac=<mac>  forgets one network (no restart)
+    //   POST /reset?what=wifi&mac=<mac>          forgets every network, restarts in setup
+    //   POST /reset?what=all&mac=<mac>           everything but activation and display rotation
+    //   POST /reset/activation?mac=<mac>         only the XiaoZhi activation
+    // Passwords are never sent. The changes need the robot's MAC (from GET
+    // /version, colons optional), so that a request meant for another robot on
+    // the same network cannot wipe this one.
+    static esp_err_t SendJson(httpd_req_t* req, const char* status, const char* body)
+    {
+        httpd_resp_set_status(req, status);
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, body);
+    }
+
+    static std::string UrlDecode(const char* text)
+    {
+        std::string out;
+        for (const char* p = text; *p != '\0'; p++) {
+            if (*p == '+') {
+                out += ' ';
+            } else if (*p == '%' && isxdigit(static_cast<unsigned char>(p[1])) &&
+                       isxdigit(static_cast<unsigned char>(p[2]))) {
+                char hex[3] = {p[1], p[2], '\0'};
+                out += static_cast<char>(strtol(hex, nullptr, 16));
+                p += 2;
+            } else {
+                out += *p;
+            }
+        }
+        return out;
+    }
+
+    // An SSID is at most 32 bytes, i.e. 96 characters once percent-encoded.
+    static std::string QueryString(httpd_req_t* req, const char* key)
+    {
+        char query[256];
+        char value[100];
+        if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+            httpd_query_key_value(query, key, value, sizeof(value)) != ESP_OK) {
+            return "";
+        }
+        return UrlDecode(value);
+    }
+
+    static std::string MacDigits(const std::string& mac)
+    {
+        std::string digits;
+        for (char c : mac) {
+            if (isxdigit(static_cast<unsigned char>(c))) {
+                digits += static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            }
+        }
+        return digits;
+    }
+
+    static bool MacMatches(httpd_req_t* req)
+    {
+        std::string given = MacDigits(QueryString(req, "mac"));
+        return given.size() == 12 && given == MacDigits(SystemInfo::GetMacAddress());
+    }
+
+    static esp_err_t WifiListHandler(httpd_req_t* req)
+    {
+        cJSON* root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "current", WifiManager::GetInstance().GetSsid().c_str());
+        cJSON* networks = cJSON_AddArrayToObject(root, "networks");
+        // Read from NVS rather than SsidManager's list, which the Wi-Fi tasks own.
+        Settings settings("wifi");
+        for (int i = 0; i < 10; i++) {  // SsidManager keeps at most 10
+            std::string key = i == 0 ? "ssid" : "ssid" + std::to_string(i);
+            std::string ssid = settings.GetString(key);
+            if (!ssid.empty()) {
+                cJSON_AddItemToArray(networks, cJSON_CreateString(ssid.c_str()));
+            }
+        }
+        char* printed = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        if (printed == nullptr) {
+            return SendJson(req, "500 Internal Server Error", "{\"ok\":false}");
+        }
+        esp_err_t err = SendJson(req, "200 OK", printed);
+        cJSON_free(printed);
+        return err;
+    }
+
+    static esp_err_t WifiDeleteHandler(httpd_req_t* req)
+    {
+        if (!MacMatches(req)) {
+            return SendJson(req, "403 Forbidden", "{\"ok\":false,\"error\":\"mac\"}");
+        }
+        std::string ssid = QueryString(req, "ssid");
+        auto& manager = SsidManager::GetInstance();
+        const auto& list = manager.GetSsidList();
+        for (size_t i = 0; i < list.size(); i++) {
+            if (!ssid.empty() && list[i].ssid == ssid) {
+                manager.RemoveSsid(static_cast<int>(i));  // as the setup page's /saved/delete
+                ESP_LOGI(TAG, "Wi-Fi network forgotten: %s", ssid.c_str());
+                return WifiListHandler(req);
+            }
+        }
+        return SendJson(req, "404 Not Found", "{\"ok\":false,\"error\":\"ssid\"}");
+    }
+
+    // NVS namespaces that hold the XiaoZhi activation: "board" has the uuid the
+    // robot sends as Client-Id, "mqtt" and "websocket" the connection data the
+    // server hands out once the robot is activated. "phy" is the radio
+    // calibration and is never erased.
+    static bool IsActivationNamespace(const char* name)
+    {
+        return strcmp(name, "board") == 0 || strcmp(name, "mqtt") == 0 ||
+               strcmp(name, "websocket") == 0;
+    }
+
+    // Erase every NVS namespace for which erase(name) is true.
+    static void EraseNamespaces(bool (*erase)(const char* name))
+    {
+        std::vector<std::string> namespaces;
+        nvs_iterator_t it = nullptr;
+        esp_err_t err = nvs_entry_find(NVS_DEFAULT_PART_NAME, nullptr, NVS_TYPE_ANY, &it);
+        while (err == ESP_OK) {
+            nvs_entry_info_t info;
+            nvs_entry_info(it, &info);
+            if (strcmp(info.namespace_name, "phy") != 0 && erase(info.namespace_name) &&
+                std::find(namespaces.begin(), namespaces.end(), info.namespace_name) ==
+                    namespaces.end()) {
+                namespaces.push_back(info.namespace_name);
+            }
+            err = nvs_entry_next(&it);
+        }
+        nvs_release_iterator(it);
+        for (const auto& name : namespaces) {
+            nvs_handle_t handle;
+            if (nvs_open(name.c_str(), NVS_READWRITE, &handle) == ESP_OK) {
+                nvs_erase_all(handle);
+                nvs_commit(handle);
+                nvs_close(handle);
+                ESP_LOGI(TAG, "Erased NVS namespace %s", name.c_str());
+            }
+        }
+    }
+
+    // Everything but the activation, then the display rotation is put back: on
+    // robots whose panel is mounted upside down, a wiped rotation would show
+    // everything upside down.
+    static void EraseMemoryKeepingActivationAndDisplay()
+    {
+        DisplayOrientation orientation = LoadDisplayOrientation();
+        // Empty the in-memory Wi-Fi list first, so that nothing writes it back.
+        SsidManager::GetInstance().Clear();
+        EraseNamespaces([](const char* name) { return !IsActivationNamespace(name); });
+        Settings settings(kDisplaySettings, true);
+        settings.SetBool("disp_flip", orientation.flip);
+        settings.SetInt("disp_gap_x", orientation.gap_x);
+        settings.SetInt("disp_gap_y", orientation.gap_y);
+    }
+
+    static esp_err_t ResetHandler(httpd_req_t* req)
+    {
+        if (!MacMatches(req)) {
+            return SendJson(req, "403 Forbidden", "{\"ok\":false,\"error\":\"mac\"}");
+        }
+        std::string what = QueryString(req, "what");
+        if (what == "wifi") {
+            SsidManager::GetInstance().Clear();
+            ESP_LOGW(TAG, "Reset: every Wi-Fi network forgotten, restarting");
+        } else if (what == "all") {
+            EraseMemoryKeepingActivationAndDisplay();
+            ESP_LOGW(TAG, "Reset: memory erased (activation and display kept), restarting");
+        } else {
+            return SendJson(req, "400 Bad Request", "{\"ok\":false,\"error\":\"what\"}");
+        }
+        esp_err_t err = SendJson(req, "200 OK", "{\"ok\":true,\"restart\":true}");
+        RestartLater(1000);
+        return err;
+    }
+
+    // Only the activation: a new uuid is generated at the next boot and the
+    // server connection data is asked for again. Wi-Fi and settings are kept.
+    static esp_err_t ResetActivationHandler(httpd_req_t* req)
+    {
+        if (!MacMatches(req)) {
+            return SendJson(req, "403 Forbidden", "{\"ok\":false,\"error\":\"mac\"}");
+        }
+        EraseNamespaces(IsActivationNamespace);
+        ESP_LOGW(TAG, "Reset: activation erased, restarting");
+        esp_err_t err = SendJson(req, "200 OK", "{\"ok\":true,\"restart\":true}");
+        RestartLater(1000);
+        return err;
+    }
+
     // Peppe: clock mode and style.
     //   GET  /clock                     {"on":false,"style":3}
     //   POST /clock?on=0|1&style=1..4   either or both; saved, applied at once
@@ -632,6 +828,36 @@ private:
         }
         ESP_LOGI(TAG, "LED scanner %s", scanner == 1 ? "on" : "off");
         return SendLedSettings(req, scanner == 1);
+    }
+
+    // Peppe: speaker volume, the same setting as "alza il volume" by voice.
+    //   GET  /volume              {"volume":70}
+    //   POST /volume?value=0..100 applied at once and saved, no restart
+    static esp_err_t SendVolume(httpd_req_t* req, int volume)
+    {
+        char reply[24];
+        snprintf(reply, sizeof(reply), "{\"volume\":%d}", volume);
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, reply);
+    }
+
+    static esp_err_t VolumeGetHandler(httpd_req_t* req)
+    {
+        return SendVolume(req, Board::GetInstance().GetAudioCodec()->output_volume());
+    }
+
+    static esp_err_t VolumeSetHandler(httpd_req_t* req)
+    {
+        int volume = QueryInt(req, "value", -1);
+        if (volume < 0 || volume > 100) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_set_type(req, "application/json");
+            return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"value\"}");
+        }
+        // The voice command changes it from the main task: do the same.
+        Application::GetInstance().Schedule(
+            [volume]() { Board::GetInstance().GetAudioCodec()->SetOutputVolume(volume); });
+        return SendVolume(req, volume);
     }
 
     // Peppe: "speak through the assistant" endpoint.
@@ -780,8 +1006,8 @@ private:
     }
 
     // Peppe's own HTTP server, on port 8080: POST /speak/begin, POST /speak,
-    // GET /log, GET /version, GET/POST /display, GET/POST /led, GET/POST /clock
-    // and GET/POST /problem.
+    // GET /log, GET /version, GET/POST /display, GET/POST /led, GET/POST /volume,
+    // GET/POST /clock, GET/POST /problem, GET /wifi, POST /wifi/delete and POST /reset.
     //
     // It is separate from the web control server on port 80 because that one
     // keeps its handle private inside the servo_dog_ctrl managed component, so
@@ -793,7 +1019,7 @@ private:
         config.ctrl_port = 32769;  // the web control server already owns the default one
         config.stack_size = 6144;
         config.max_open_sockets = 2;
-        config.max_uri_handlers = 12;
+        config.max_uri_handlers = 20;
         config.lru_purge_enable = true;
 
         httpd_handle_t server = nullptr;
@@ -844,6 +1070,20 @@ private:
             .user_ctx = nullptr,
         };
         httpd_register_uri_handler(server, &led_set_uri);
+        static const httpd_uri_t volume_get_uri = {
+            .uri = "/volume",
+            .method = HTTP_GET,
+            .handler = VolumeGetHandler,
+            .user_ctx = nullptr,
+        };
+        httpd_register_uri_handler(server, &volume_get_uri);
+        static const httpd_uri_t volume_set_uri = {
+            .uri = "/volume",
+            .method = HTTP_POST,
+            .handler = VolumeSetHandler,
+            .user_ctx = nullptr,
+        };
+        httpd_register_uri_handler(server, &volume_set_uri);
         static const httpd_uri_t clock_get_uri = {
             .uri = "/clock",
             .method = HTTP_GET,
@@ -872,6 +1112,34 @@ private:
             .user_ctx = nullptr,
         };
         httpd_register_uri_handler(server, &problem_clear_uri);
+        static const httpd_uri_t wifi_list_uri = {
+            .uri = "/wifi",
+            .method = HTTP_GET,
+            .handler = WifiListHandler,
+            .user_ctx = nullptr,
+        };
+        httpd_register_uri_handler(server, &wifi_list_uri);
+        static const httpd_uri_t wifi_delete_uri = {
+            .uri = "/wifi/delete",
+            .method = HTTP_POST,
+            .handler = WifiDeleteHandler,
+            .user_ctx = nullptr,
+        };
+        httpd_register_uri_handler(server, &wifi_delete_uri);
+        static const httpd_uri_t reset_uri = {
+            .uri = "/reset",
+            .method = HTTP_POST,
+            .handler = ResetHandler,
+            .user_ctx = nullptr,
+        };
+        httpd_register_uri_handler(server, &reset_uri);
+        static const httpd_uri_t reset_activation_uri = {
+            .uri = "/reset/activation",
+            .method = HTTP_POST,
+            .handler = ResetActivationHandler,
+            .user_ctx = nullptr,
+        };
+        httpd_register_uri_handler(server, &reset_activation_uri);
         static const httpd_uri_t speak_uri = {
             .uri = "/speak",
             .method = HTTP_POST,
