@@ -317,6 +317,26 @@ void EmojiWidget::HideWifiConfig() {
     }
 }
 
+void EmojiWidget::ShowNotice(const std::string& top, const std::string& bottom) {
+    if (!player_) {
+        return;
+    }
+    if (text_screen_ == TextScreen::kNotice) {
+        player_->SetOverlay(top, bottom, 3);  // keep the animation going, no restart
+        return;
+    }
+    ShowTextScreen(TextScreen::kNotice, top, bottom, 3);
+}
+
+void EmojiWidget::HideNotice() {
+    if (!player_ || text_screen_ != TextScreen::kNotice) {
+        return;
+    }
+    text_screen_ = TextScreen::kNone;
+    player_->ClearOverlay();
+    player_->StartPlayer("wake", true, 15);
+}
+
 void EmojiWidget::ShowTextScreen(TextScreen screen, const std::string& top,
                                  const std::string& bottom, int bottom_max_scale) {
     if (!player_) {

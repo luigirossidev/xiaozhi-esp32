@@ -100,6 +100,12 @@ public:
     void HideClock();
     bool IsClockShown() const { return clock_shown_; }
 
+    // Peppe: a notice written over the blinking eyes, e.g. the Wi-Fi reset
+    // countdown. It replaces the clock; calling it again only changes the text.
+    // HideNotice() brings back the resting eyes.
+    void ShowNotice(const std::string& top, const std::string& bottom);
+    void HideNotice();
+
     anim::EmojiPlayer* GetPlayer()
     {
         return player_.get();
@@ -109,7 +115,8 @@ private:
     // Screens that write text over the eyes. While one is shown, emotion
     // changes are ignored so nothing moves the eyes under the text.
     // kNoInternet: Wi-Fi is connected but the server cannot be reached.
-    enum class TextScreen { kNone, kWifiConfig, kActivation, kNoInternet };
+    // kNotice: ShowNotice().
+    enum class TextScreen { kNone, kWifiConfig, kActivation, kNoInternet, kNotice };
 
     void ShowTextScreen(TextScreen screen, const std::string& top, const std::string& bottom,
                         int bottom_max_scale);

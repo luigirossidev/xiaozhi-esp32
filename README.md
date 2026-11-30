@@ -213,6 +213,12 @@ Senza cavi, se Peppe è collegato a una rete, l'app può fare lo stesso con `POS
 `what=all` cancella tutto tranne l'attivazione e la rotazione dello schermo, e
 `POST /reset/activation` cancella solo l'attivazione.
 
+Anche col solo pulsante BOOT, senza app né cavi: con Peppe a riposo **tienilo premuto per 15
+secondi**. Dopo 10 secondi sullo schermo compare "RESET WI-FI" con un conto alla rovescia da 5;
+allo zero Peppe dimentica tutte le reti salvate (solo quelle: attivazione e impostazioni restano) e
+si riavvia in configurazione Wi-Fi. Se lasci il pulsante durante il conto alla rovescia non succede
+niente, e l'orologio, che a 3 secondi era cambiato, torna com'era.
+
 C'è anche una scorciatoia senza cavi: **premi il pulsante BOOT durante l'avvio**, mentre Peppe si
 sta ancora accendendo, e rientra subito in modalità configurazione Wi-Fi senza cancellare niente
 ([esp_hi.cc:171-177](main/boards/espressif/esp-hi/esp_hi.cc#L171-L177)).

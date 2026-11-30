@@ -30,6 +30,7 @@
 #include "led_strip.h"
 #include "driver/rmt_tx.h"
 #include "device_state.h"
+#include <ssid_manager.h>
 
 #include "sdkconfig.h"
 
@@ -39,7 +40,6 @@
 #include <esp_app_desc.h>
 #include <esp_system.h>
 #include <esp_timer.h>
-#include <ssid_manager.h>
 #include <wifi_manager.h>
 #include <cJSON.h>
 #include <nvs.h>
@@ -144,7 +144,8 @@ private:
     ScannerLed* led_ = nullptr;
     PeppeStateLed* state_led_ = nullptr;
 
-    // Peppe: clock mode. A 3-second press of BOOT while Peppe rests toggles it.
+    // Peppe: clock mode. A 3-second press of BOOT while Peppe rests toggles it
+    // (see OnBootPressDown()).
     // A conversation hides the clock; it comes back kClockResumeMs after Peppe
     // is at rest again. The choice is kept in NVS ("clock_on", off by default),
     // so after a restart the clock comes back once Peppe is at rest. Only the
@@ -211,13 +212,119 @@ private:
         });
     }
 
-    // Main task: the 3-second press of BOOT.
-    void ToggleClock()
+    // Peppe: holding BOOT while Peppe rests.
+    //   3 s   the clock is toggled (OnBootLongPress)
+    //   10 s  "RESET WI-FI" and a countdown from 5 replace the screen, and the
+    //         clock goes back to what it was before the press
+    //   15 s  every saved Wi-Fi network is forgotten and Peppe restarts, in
+    //         Wi-Fi setup since no network is left
+    // Released during the countdown, nothing is erased. The hold is dropped if
+    // Peppe stops resting. All of this runs on the main task.
+    static constexpr int kWifiResetCountdownMs = 10000;
+    static constexpr int kWifiResetHoldMs = 15000;
+    static constexpr int kBootHoldTickMs = 200;
+    esp_timer_handle_t boot_hold_timer_ = nullptr;
+    int64_t boot_hold_start_us_ = 0;  // 0: no hold that started at rest
+    bool boot_hold_toggled_clock_ = false;
+    int boot_hold_shown_seconds_ = 0;  // number on screen, 0 while no countdown
+
+    void OnBootPressDown(int64_t when_us)
     {
+        CancelBootHold();
         if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
             return;
         }
+        if (boot_hold_timer_ == nullptr) {
+            esp_timer_create_args_t args = {};
+            args.callback = [](void* arg) {
+                auto* self = static_cast<EspHi*>(arg);
+                Application::GetInstance().Schedule([self]() { self->OnBootHoldTick(); });
+            };
+            args.arg = this;
+            args.name = "boot_hold";
+            if (esp_timer_create(&args, &boot_hold_timer_) != ESP_OK) {
+                boot_hold_timer_ = nullptr;
+                return;
+            }
+        }
+        boot_hold_start_us_ = when_us;
+        esp_timer_start_periodic(boot_hold_timer_, kBootHoldTickMs * 1000ULL);
+    }
+
+    // The 3-second press of BOOT.
+    void OnBootLongPress()
+    {
+        if (boot_hold_start_us_ == 0 ||
+            Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+            return;
+        }
         SetClockMode(!clock_wanted_);
+        boot_hold_toggled_clock_ = true;
+    }
+
+    void OnBootHoldTick()
+    {
+        if (boot_hold_start_us_ == 0) {
+            return;
+        }
+        if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+            CancelBootHold();
+            return;
+        }
+        int64_t held_ms = (esp_timer_get_time() - boot_hold_start_us_) / 1000;
+        if (held_ms < kWifiResetCountdownMs) {
+            return;
+        }
+        if (held_ms >= kWifiResetHoldMs) {
+            esp_timer_stop(boot_hold_timer_);
+            boot_hold_start_us_ = 0;
+            ResetWifiFromButton();
+            return;
+        }
+        if (boot_hold_toggled_clock_) {
+            // The user is after the reset, not the clock: put it back.
+            boot_hold_toggled_clock_ = false;
+            SetClockMode(!clock_wanted_);
+        }
+        int seconds = static_cast<int>((kWifiResetHoldMs - held_ms + 999) / 1000);  // 5..1
+        if (seconds != boot_hold_shown_seconds_ && display_ != nullptr) {
+            if (boot_hold_shown_seconds_ == 0) {
+                ESP_LOGW(TAG, "BOOT held: Wi-Fi reset countdown");
+            }
+            boot_hold_shown_seconds_ = seconds;
+            display_->ShowNotice("RESET WI-FI", std::to_string(seconds));
+        }
+    }
+
+    // On release, or when Peppe stops resting: stop, and undo the countdown screen.
+    void CancelBootHold()
+    {
+        if (boot_hold_timer_ != nullptr) {
+            esp_timer_stop(boot_hold_timer_);
+        }
+        bool countdown_shown = boot_hold_shown_seconds_ != 0;
+        boot_hold_start_us_ = 0;
+        boot_hold_toggled_clock_ = false;
+        boot_hold_shown_seconds_ = 0;
+        if (countdown_shown && display_ != nullptr) {
+            ESP_LOGI(TAG, "Wi-Fi reset cancelled");
+            display_->HideNotice();
+            if (clock_wanted_ &&
+                Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                ShowClock();
+            }
+        }
+    }
+
+    // Forget the saved networks only: activation and settings stay.
+    void ResetWifiFromButton()
+    {
+        ESP_LOGW(TAG, "BOOT held for 15 s: forgetting every Wi-Fi network, restarting");
+        if (display_ != nullptr) {
+            display_->ShowNotice("RESET WI-FI", "RIAVVIO");
+        }
+        SsidManager::GetInstance().Clear();
+        RestartLater(1500);  // leave the screen up for a moment
     }
 
     // Main task: turn clock mode on or off and save the choice. At rest the
@@ -1255,9 +1362,16 @@ private:
             app.ToggleChatState();
         });
 
-        // Peppe: a 3-second press while at rest toggles the clock.
+        // Peppe: holding BOOT while at rest, see OnBootPressDown().
+        boot_button_.OnPressDown([this]() {
+            int64_t now = esp_timer_get_time();
+            Application::GetInstance().Schedule([this, now]() { OnBootPressDown(now); });
+        });
         boot_button_.OnLongPress([this]() {
-            Application::GetInstance().Schedule([this]() { ToggleClock(); });
+            Application::GetInstance().Schedule([this]() { OnBootLongPress(); });
+        });
+        boot_button_.OnPressUp([this]() {
+            Application::GetInstance().Schedule([this]() { CancelBootHold(); });
         });
 
         audio_wake_button_.OnPressDown([this]() {
