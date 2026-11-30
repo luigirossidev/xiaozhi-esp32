@@ -385,6 +385,36 @@ private:
         ESP_LOGI(TAG, "No Wi-Fi network saved: will restart after the first setup");
     }
 
+    // Peppe: restart after every successful setup, not only the first one.
+    //
+    // A robot with saved networks enters config mode when none of them can be
+    // reached (e.g. at a demo). The NVS poll above does not fire then, because
+    // the saved list was not empty. In config mode the station only gets an IP
+    // while /submit tests new credentials, and /submit saves them right after,
+    // so an IP in config mode means the setup worked: restart shortly after,
+    // unless config mode was left meanwhile (the browser page calls /exit).
+    static constexpr int kSetupRestartDelayMs = 3000;  // /submit saves and replies first
+    static inline std::atomic<bool> in_config_mode_{false};
+    static inline std::atomic<bool> setup_restart_pending_{false};
+
+    static void OnStaGotIp(void*, esp_event_base_t, int32_t, void*)
+    {
+        if (!in_config_mode_ || setup_restart_pending_.exchange(true)) {
+            return;
+        }
+        ESP_LOGI(TAG, "Wi-Fi setup succeeded in config mode, restarting");
+        xTaskCreate(
+            [](void*) {
+                vTaskDelay(pdMS_TO_TICKS(kSetupRestartDelayMs));
+                if (in_config_mode_ && HasSavedWifi()) {
+                    esp_restart();
+                }
+                setup_restart_pending_ = false;
+                vTaskDelete(nullptr);
+            },
+            "peppe_setup", 2048, nullptr, 5, nullptr);
+    }
+
 #ifdef CONFIG_ESP_HI_WEB_CONTROL_ENABLED
     // Peppe: in-memory log, readable with GET http://<ip>:8080/log.
     //
@@ -1001,6 +1031,7 @@ private:
         esp_event_loop_create_default();
         esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &OnWifiDisconnected,
                                    nullptr);
+        esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &OnStaGotIp, nullptr);
 
 #ifdef CONFIG_ESP_HI_WEB_CONTROL_ENABLED
         esp_event_loop_create_default();
@@ -1235,6 +1266,7 @@ public:
         WifiBoard::SetNetworkEventCallback(
             [this, callback = std::move(callback)](NetworkEvent event, const std::string& data) {
                 if (event == NetworkEvent::WifiConfigModeEnter) {
+                    in_config_mode_ = true;
                     WatchFirstWifiSetup();
                     // With networks saved, config mode means none of them worked.
                     if (HasSavedWifi()) {
@@ -1259,6 +1291,7 @@ public:
                     });
                 } else if (event == NetworkEvent::WifiConfigModeExit ||
                            event == NetworkEvent::Connected) {
+                    in_config_mode_ = false;
                     if (event == NetworkEvent::Connected) {
                         rome_time::StartSync();
                     }
